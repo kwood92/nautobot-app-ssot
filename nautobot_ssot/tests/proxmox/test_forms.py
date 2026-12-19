@@ -19,19 +19,25 @@ from nautobot.virtualization.models import ClusterType
 
 from nautobot_ssot.integrations.proxmox.forms import SSOTProxmoxConfigForm
 
+PASS_THROUGH_FIELDS = (
+    "proxmox_secrets_group",
+    "proxmox_remote_url",
+    "proxmox_verify_ssl",
+    "proxmox_timeout",
+)
+
 
 class SSOTProxmoxConfigFormTestCase(TestCase):
-    """Tests for the SSOTProxmoxConfigForm pass-through fields."""
+    """Tests for the SSOTProxmoxConfigForm."""
 
     @classmethod
     def setUpTestData(cls):
         """Set up data shared across tests."""
-        cls.good_secrets_group = cls._build_secrets_group("ProxmoxFormGoodSG", with_token=True)
-        cls.bad_secrets_group = cls._build_secrets_group("ProxmoxFormBadSG", with_token=False)
+        cls.secrets_group = cls._build_secrets_group("ProxmoxFormSG")
         cls.integration = ExternalIntegration.objects.create(
             name="ProxmoxFormUnitTestInstance",
             remote_url="https://placeholder.local:8006",
-            secrets_group=cls.bad_secrets_group,
+            secrets_group=cls.secrets_group,
             verify_ssl=False,
             timeout=30,
         )
@@ -72,18 +78,14 @@ class SSOTProxmoxConfigFormTestCase(TestCase):
             "default_location": cls.location.pk,
             "default_device_type": cls.device_type.pk,
             "default_device_role": cls.device_role.pk,
-            "proxmox_remote_url": "https://new-remote.local:8006",
-            "proxmox_verify_ssl": True,
-            "proxmox_timeout": 45,
         }
 
     @staticmethod
-    def _build_secrets_group(name, with_token):
-        """Create a Secrets Group with a REST Username secret and, optionally, a REST Token secret.
+    def _build_secrets_group(name):
+        """Create a Secrets Group with a REST Username and a REST Token secret.
 
         Args:
             name (str): Secrets Group name, also used as the Secret name prefix.
-            with_token (bool): Whether to add the REST Token secret.
 
         Returns:
             SecretsGroup: The created or existing group.
@@ -99,53 +101,54 @@ class SSOTProxmoxConfigFormTestCase(TestCase):
             secret_type=SecretsGroupSecretTypeChoices.TYPE_USERNAME,
             defaults={"secret": token_id},
         )
-        if with_token:
-            token_secret, _ = Secret.objects.get_or_create(
-                name=f"{name}-secret",
-                defaults={
-                    "provider": "environment-variable",
-                    "parameters": {"variable": "NAUTOBOT_SSOT_PROXMOX_TOKEN_SECRET"},
-                },
-            )
-            SecretsGroupAssociation.objects.get_or_create(
-                secrets_group=secrets_group,
-                access_type=SecretsGroupAccessTypeChoices.TYPE_REST,
-                secret_type=SecretsGroupSecretTypeChoices.TYPE_TOKEN,
-                defaults={"secret": token_secret},
-            )
+        token_secret, _ = Secret.objects.get_or_create(
+            name=f"{name}-secret",
+            defaults={
+                "provider": "environment-variable",
+                "parameters": {"variable": "NAUTOBOT_SSOT_PROXMOX_TOKEN_SECRET"},
+            },
+        )
+        SecretsGroupAssociation.objects.get_or_create(
+            secrets_group=secrets_group,
+            access_type=SecretsGroupAccessTypeChoices.TYPE_REST,
+            secret_type=SecretsGroupSecretTypeChoices.TYPE_TOKEN,
+            defaults={"secret": token_secret},
+        )
         return secrets_group
 
-    def test_selecting_secrets_group_missing_token_is_rejected(self):
-        """Picking a Secrets Group without a REST Token association fails model validation."""
-        form_data = dict(self.base_form_data)
-        form_data["proxmox_secrets_group"] = self.bad_secrets_group.pk
-        form = SSOTProxmoxConfigForm(data=form_data)
-        self.assertFalse(form.is_valid())
-        self.assertIn("proxmox_instance", form.errors)
-        self.assertIn("Token", form.errors["proxmox_instance"][0])
+    def test_pass_through_fields_are_not_part_of_the_form(self):
+        """The form no longer exposes the ExternalIntegration pass-through fields."""
+        form = SSOTProxmoxConfigForm()
+        for field_name in PASS_THROUGH_FIELDS:
+            self.assertNotIn(field_name, form.fields)
 
-    def test_selecting_valid_secrets_group_writes_through_to_integration(self):
-        """A valid Secrets Group plus URL/verify_ssl/timeout write through to the ExternalIntegration."""
+    def test_saving_the_config_does_not_modify_the_external_integration(self):
+        """Saving the config leaves the linked ExternalIntegration untouched, even when its fields are posted."""
         form_data = dict(self.base_form_data)
-        form_data["proxmox_secrets_group"] = self.good_secrets_group.pk
+        form_data.update(
+            {
+                "proxmox_secrets_group": self.secrets_group.pk,
+                "proxmox_remote_url": "https://elsewhere.local:8006",
+                "proxmox_verify_ssl": True,
+                "proxmox_timeout": 45,
+            }
+        )
         form = SSOTProxmoxConfigForm(data=form_data)
         self.assertTrue(form.is_valid(), form.errors)
         form.save()
 
         self.integration.refresh_from_db()
-        self.assertEqual(self.integration.secrets_group, self.good_secrets_group)
-        self.assertEqual(self.integration.remote_url, "https://new-remote.local:8006")
-        self.assertTrue(self.integration.verify_ssl)
-        self.assertEqual(self.integration.timeout, 45)
+        self.assertEqual(self.integration.remote_url, "https://placeholder.local:8006")
+        self.assertEqual(self.integration.secrets_group, self.secrets_group)
+        self.assertFalse(self.integration.verify_ssl)
+        self.assertEqual(self.integration.timeout, 30)
 
     def test_secrets_and_secrets_group_are_never_created_by_the_form(self):
         """Saving the form creates no Secret or SecretsGroup objects."""
         secret_count_before = Secret.objects.count()
         secrets_group_count_before = SecretsGroup.objects.count()
 
-        form_data = dict(self.base_form_data)
-        form_data["proxmox_secrets_group"] = self.good_secrets_group.pk
-        form = SSOTProxmoxConfigForm(data=form_data)
+        form = SSOTProxmoxConfigForm(data=self.base_form_data)
         self.assertTrue(form.is_valid(), form.errors)
         form.save()
 
